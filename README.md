@@ -2,6 +2,7 @@
 
 ## Archivos
 - `firmware/StrideSensor/StrideSensor.ino`: detecta de 1 a 4 MLX90393 en los dos buses I2C, los configura, mide y envía los valores **crudos** con sus status bytes.
+- `firmware/StrideSensorC3/StrideSensorC3.ino`: misma función y mismo protocolo para **ESP32-C3 Super Mini**, de 1 a 5 sensores en dos buses I2C por software (ver abajo).
 - `python/viewer.py`: gráficas en tiempo real, cambio de configuración, estado por sensor y registro de mensajes del ESP32.
 - `banco_calibracion/`: banco de calibración con motor paso a paso (independiente, ver su README).
 
@@ -15,6 +16,19 @@ Todos los sensores: VDD y CS a 3V3, GND común.
 
 - Se buscan sensores en 0x0C–0x1B en ambos buses (máx. 4). Dos sensores en el mismo bus necesitan direcciones distintas (A0/A1).
 - Pull-ups de 4.7 kΩ en SDA/SCL de cada bus si el breakout no los trae.
+
+### ESP32-C3 Super Mini (`StrideSensorC3`)
+La C3 tiene un solo controlador I2C, así que los dos buses se manejan por software (bit-banging).
+
+| Bus | SDA | SCL | Sensores previstos |
+|---|---|---|---|
+| bus0 | GPIO4 | GPIO5 | 2 |
+| bus1 | GPIO6 | GPIO7 | 3 |
+
+- Máx. 5 sensores en total; en cada bus, direcciones distintas (A0/A1).
+- Pull-ups externos de 2.2–4.7 kΩ obligatorios (los internos de ~45 kΩ no bastan).
+- Arduino IDE: placa *ESP32C3 Dev Module*, **USB CDC On Boot: Enabled** (si no, no compila: la Super Mini no tiene conversor USB-UART).
+- `arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc firmware/StrideSensorC3`
 
 ## Uso
 1. Cargar `firmware/StrideSensor/StrideSensor.ino` con Arduino IDE (placa ESP32).

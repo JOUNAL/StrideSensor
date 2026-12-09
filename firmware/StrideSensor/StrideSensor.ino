@@ -25,12 +25,18 @@
     cfg     reenvía S y C
     scan    vuelve a buscar los sensores y los configura
     regs    vuelca los registros 0x00-0x02 de cada sensor
+    i2c <khz>   cambia el reloj I2C de ambos buses (100-400); 400 solo con pull-ups externos
+
+  Si un bus deja de responder RECOVERY_FAILS ciclos seguidos se libera (9 pulsos de SCL + STOP),
+  se reinicia el controlador y se reconfiguran sus sensores. Se informa con '#bus<n>: recuperado'.
 */
 
 #include <Wire.h>
 
 #define SERIAL_BAUD 921600
-#define I2C_FREQ    100000   // igual que el Range que funcionaba; 400 kHz puede fallar con cables largos
+#define I2C_FREQ    100000   // por defecto; 400 kHz (comando 'i2c 400') necesita pull-ups externos de 2.2-4.7k
+#define I2C_TIMEOUT_MS 5     // un bus colgado no bloquea el loop más de esto
+#define RECOVERY_FAILS 3     // ciclos seguidos sin respuesta antes de liberar el bus (máx. 1 vez/s)
 #define MAX_SENS    4
 
 // Comandos (datasheet, tabla 11)
@@ -44,9 +50,36 @@
 #define ST_ERROR 0x10   // tabla 12
 #define HALLCONF 0x0C
 
+struct Bus { TwoWire *wire; uint8_t sda, scl; uint8_t fails; uint32_t lastRec; };
+Bus buses[2] = { {&Wire, 21, 22, 0, 0}, {&Wire1, 23, 4, 0, 0} };
+uint32_t i2cFreq = I2C_FREQ;
+
 struct Sensor { TwoWire *bus; uint8_t busId; uint8_t addr; };
 Sensor sens[MAX_SENS];
 int nSens = 0;
+
+void beginBus(Bus &b) {
+  b.wire->begin(b.sda, b.scl, i2cFreq);
+  b.wire->setTimeOut(I2C_TIMEOUT_MS);
+}
+
+// Libera un esclavo que se quedó a mitad de byte sujetando SDA: pulsos de SCL hasta que
+// suelte SDA (máx. 9) y luego un STOP manual. Después se reinicia el controlador.
+void recoverBus(Bus &b) {
+  b.wire->end();
+  pinMode(b.sda, INPUT_PULLUP);
+  pinMode(b.scl, OUTPUT_OPEN_DRAIN);
+  digitalWrite(b.scl, HIGH);
+  delayMicroseconds(5);
+  for (int i = 0; i < 9 && digitalRead(b.sda) == LOW; i++) {
+    digitalWrite(b.scl, LOW);  delayMicroseconds(5);
+    digitalWrite(b.scl, HIGH); delayMicroseconds(5);
+  }
+  pinMode(b.sda, OUTPUT_OPEN_DRAIN);                 // STOP: SDA sube con SCL alto
+  digitalWrite(b.sda, LOW);  delayMicroseconds(5);
+  digitalWrite(b.sda, HIGH); delayMicroseconds(5);
+  beginBus(b);
+}
 
 uint8_t gain = 0, res = 2, osr = 0, filt = 2;   // máximo rango, lo más rápido permitido
 uint32_t tconvUs = 0;
@@ -166,8 +199,8 @@ void printInfo() {
 
 void scan() {
   nSens = 0;
-  scanBus(Wire, 0);
-  scanBus(Wire1, 1);
+  scanBus(*buses[0].wire, 0);
+  scanBus(*buses[1].wire, 1);
   delay(5);                                         // tras RT
   if (nSens == 0) Serial.println("#ERR ningun MLX90393 encontrado (0x0C-0x1B en ambos buses)");
   configureAll();
@@ -189,6 +222,14 @@ void handle(String line) {
       configureAll();
     }
     printInfo();
+  }
+  else if (sscanf(line.c_str(), "i2c %d", &g) == 1) {
+    if (g < 10 || g > 400) Serial.println("#ERR uso: i2c <khz 10-400>");
+    else {
+      i2cFreq = (uint32_t)g * 1000;
+      for (auto &b : buses) b.wire->setClock(i2cFreq);
+      Serial.printf("#I2C a %d kHz\n", g);
+    }
   }
   else if (line == "cfg")  printInfo();
   else if (line == "scan") scan();
@@ -216,10 +257,10 @@ void pollSerial() {
 
 // ------------------------------- Main ----------------------------------------
 void setup() {
+  Serial.setTxBufferSize(1024);                     // una línea D no bloquea el loop
   Serial.begin(SERIAL_BAUD);
   delay(300);
-  Wire.begin(21, 22, I2C_FREQ);
-  Wire1.begin(23, 4, I2C_FREQ);
+  for (auto &b : buses) beginBus(b);
   Serial.println("#StrideSensor");
   scan();
 }
@@ -263,4 +304,20 @@ void loop() {
   }
   line[n++] = '\n';
   Serial.write((uint8_t *)line, n);
+
+  // Bus sin respuesta I2C (-1, no status de error) varios ciclos seguidos -> liberarlo.
+  bool dead[2] = {false, false};
+  for (int i = 0; i < nSens; i++)
+    if (sm[i] < 0 || rm[i] < 0) dead[sens[i].busId] = true;
+  for (uint8_t k = 0; k < 2; k++) {
+    Bus &b = buses[k];
+    b.fails = dead[k] ? b.fails + 1 : 0;
+    if (b.fails < RECOVERY_FAILS || millis() - b.lastRec < 1000) continue;   // máx. 1 por segundo
+    b.fails = 0;
+    b.lastRec = millis();
+    recoverBus(b);
+    for (int i = 0; i < nSens; i++)
+      if (sens[i].busId == k) configure(i);
+    Serial.printf("#bus%u: recuperado\n", k);
+  }
 }

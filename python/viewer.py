@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """
-viewer.py — Visor en tiempo real para firmware/StrideSensor (1 a 4 MLX90393).
+viewer.py — Visor en tiempo real para firmware/StrideSensor (1 a 4 MLX90393) y firmware/StrideSensorC3 (1 a 5).
 
   - Grafica Bx, By, Bz [mT] de todos los sensores, con líneas del rango de la config.
+  - Zoom: "Ventana" fija los segundos visibles; la rueda del ratón hace zoom en Y
+    ("Auto Y" lo restablece). Con "Pausa" se congela la gráfica y se puede hacer zoom
+    y desplazar libremente en X e Y (rueda / arrastrar; clic derecho para más opciones).
   - Cambia GAIN / RES / OSR / DIG_FILT.
   - Estado por sensor: OK / SAT (saturado) / ERR con el status byte decodificado.
   - Registro de mensajes del ESP32 (y de errores de lectura con los datos crudos)
@@ -35,8 +38,9 @@ SENS_Z = [1.210, 0.968, 0.726, 0.605, 0.484, 0.403, 0.323, 0.242]
 LIMIT = [32767, 32767, 22000, 11000]       # tabla 21: máximo |LSB| por RES (TCMP_EN=0)
 STATUS_BITS = [(0x80, "BURST"), (0x40, "WOC"), (0x20, "SM"), (0x10, "ERROR"),
                (0x08, "SED"), (0x04, "RS")]
-COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231"]
-WINDOW_S = 10.0
+COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4"]
+WINDOW_S = 10.0                            # ventana inicial [s]
+WINDOW_MAX_S = 60.0
 
 
 def allowed(osr, filt):
@@ -129,6 +133,9 @@ class Viewer(QtWidgets.QMainWindow):
             p = glw.addPlot(row=k, col=0)
             p.setLabel("left", name, "mT")
             p.showGrid(x=True, y=True, alpha=0.3)
+            p.setMouseEnabled(x=False, y=True)       # X la controla "Ventana" (salvo en pausa)
+            p.setClipToView(True)
+            p.setDownsampling(auto=True, mode="peak")
             if k:
                 p.setXLink(self.plots[0])
             lines = [p.addLine(y=0, pen=pg.mkPen("#888", style=QtCore.Qt.PenStyle.DashLine))
@@ -142,11 +149,31 @@ class Viewer(QtWidgets.QMainWindow):
         panel = QtWidgets.QWidget()
         pl = QtWidgets.QVBoxLayout(panel)
 
-        self.table = QtWidgets.QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["Sensor", "Bus:dir", "Bz [mT]", "|B| [mT]", "Estado"])
+        self.table = QtWidgets.QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(
+            ["Sensor", "Bus:dir", "Bx [mT]", "By [mT]", "Bz [mT]", "|B| [mT]", "Estado"])
         self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        self.table.verticalHeader().hide()
         self.table.setMaximumHeight(150)
         pl.addWidget(self.table)
+
+        zoom = QtWidgets.QGroupBox("Zoom")
+        zl = QtWidgets.QHBoxLayout(zoom)
+        zl.addWidget(QtWidgets.QLabel("Ventana"))
+        self.spin_win = QtWidgets.QDoubleSpinBox(suffix=" s", decimals=1, singleStep=0.5)
+        self.spin_win.setRange(0.2, WINDOW_MAX_S)
+        self.spin_win.setValue(WINDOW_S)
+        zl.addWidget(self.spin_win)
+        b_auto = QtWidgets.QPushButton("Auto Y")
+        b_auto.setToolTip("Rueda del ratón sobre la gráfica = zoom en Y; esto lo restablece")
+        b_auto.clicked.connect(self.auto_y)
+        zl.addWidget(b_auto)
+        self.chk_pause = QtWidgets.QCheckBox("Pausa")
+        self.chk_pause.setToolTip("Congela la gráfica para hacer zoom libre en X e Y (los datos se siguen guardando)")
+        self.chk_pause.toggled.connect(self.set_paused)
+        zl.addWidget(self.chk_pause)
+        pl.addWidget(zoom)
         self.lbl_rate = QtWidgets.QLabel("—")
         pl.addWidget(self.lbl_rate)
 
@@ -209,6 +236,14 @@ class Viewer(QtWidgets.QMainWindow):
         n = self.log.blockCount()
         self.note(f"copiadas {n} líneas al portapapeles")
 
+    def auto_y(self):
+        for p in self.plots:
+            p.enableAutoRange(axis="y")
+
+    def set_paused(self, paused):
+        for p in self.plots:
+            p.setMouseEnabled(x=paused, y=True)
+
     def note(self, text):
         self.log.appendPlainText(f"{time.strftime('%H:%M:%S')}  {text}")
 
@@ -248,10 +283,12 @@ class Viewer(QtWidgets.QMainWindow):
         self.curves = [[p.plot(pen=pg.mkPen(COLORS[i], width=1.5), name=f"S{i + 1}",
                                connect="finite") for p in self.plots]
                        for i in range(len(self.sensors))]
-        self.data = [[deque(maxlen=20000) for _ in range(4)] for _ in self.sensors]   # t, x, y, z
+        self.data = [[deque(maxlen=100000) for _ in range(4)] for _ in self.sensors]   # t, x, y, z
         self.last = [(math.nan, math.nan, math.nan, "—") for _ in self.sensors]
         self.table.setRowCount(len(self.sensors))
         for i, addr in enumerate(self.sensors):
+            for c in range(2, 7):
+                self.table.setItem(i, c, QtWidgets.QTableWidgetItem(""))
             self.table.setItem(i, 0, QtWidgets.QTableWidgetItem(f"S{i + 1}"))
             self.table.item(i, 0).setForeground(pg.mkColor(COLORS[i]))
             bus, a = addr.split(":")
@@ -334,19 +371,26 @@ class Viewer(QtWidgets.QMainWindow):
         except queue.Empty:
             pass
 
+        paused = self.chk_pause.isChecked()
+        win = self.spin_win.value()
+        t_end = None
         for i, d in enumerate(self.data):
             if not d[0]:
                 continue
-            t = list(d[0])
-            start = bisect.bisect_left(t, t[-1] - WINDOW_S)
-            for k in range(3):
-                self.curves[i][k].setData(t[start:], list(d[k + 1])[start:])
+            if not paused:
+                t = list(d[0])
+                start = bisect.bisect_left(t, t[-1] - win)
+                for k in range(3):
+                    self.curves[i][k].setData(t[start:], list(d[k + 1])[start:])
+                t_end = t[-1] if t_end is None else max(t_end, t[-1])
             bx, by, bz, state = self.last[i]
-            self.table.setItem(i, 2, QtWidgets.QTableWidgetItem(f"{bz:.2f}"))
-            self.table.setItem(i, 3, QtWidgets.QTableWidgetItem(f"{math.sqrt(bx * bx + by * by + bz * bz):.2f}"))
-            item = QtWidgets.QTableWidgetItem(state)
+            for c, v in enumerate((bx, by, bz, math.sqrt(bx * bx + by * by + bz * bz)), start=2):
+                self.table.item(i, c).setText(f"{v:.2f}")
+            item = self.table.item(i, 6)
+            item.setText(state)
             item.setForeground(pg.mkColor("#3a3" if state == "OK" else "#d00"))
-            self.table.setItem(i, 4, item)
+        if t_end is not None:
+            self.plots[0].setXRange(t_end - win, t_end, padding=0)   # las demás están enlazadas
 
         now = time.time()
         if now - self.rate_t >= 1.0:
