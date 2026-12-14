@@ -9,7 +9,7 @@
   (bit-banging en modo open-drain). Los dos buses no se usan a la vez: se recorren uno tras otro.
 
   Conexiones (ESP32-C3 Super Mini). Todos los sensores: VDD y CS -> 3V3, GND -> GND.
-      Bus 0: SDA GPIO4, SCL GPIO5   (pensado para 2 sensores)
+      Bus 0: SDA GPIO4, SCL GPIO3   (pensado para 2 sensores)
       Bus 1: SDA GPIO6, SCL GPIO7   (pensado para 3 sensores)
   Evitar GPIO2/8/9 (arranque; 8 = LED, 9 = BOOT) y GPIO20/21 (UART0).
   Pull-ups externos de 2.2-4.7k en SDA y SCL de cada bus (los internos de ~45k no bastan).
@@ -65,7 +65,7 @@ HWCDC usbSerial;
 #define HALLCONF 0x0C
 
 struct Bus { gpio_num_t sda, scl; uint8_t fails; uint32_t lastRec; };
-Bus buses[2] = { {GPIO_NUM_4, GPIO_NUM_5, 0, 0}, {GPIO_NUM_6, GPIO_NUM_7, 0, 0} };
+Bus buses[2] = { {GPIO_NUM_4, GPIO_NUM_3, 0, 0}, {GPIO_NUM_6, GPIO_NUM_7, 0, 0} };
 
 struct Sensor { uint8_t busId; uint8_t addr; };
 Sensor sens[MAX_SENS];

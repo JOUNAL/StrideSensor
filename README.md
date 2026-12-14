@@ -22,13 +22,14 @@ La C3 tiene un solo controlador I2C, así que los dos buses se manejan por softw
 
 | Bus | SDA | SCL | Sensores previstos |
 |---|---|---|---|
-| bus0 | GPIO4 | GPIO5 | 2 |
+| bus0 | GPIO4 | GPIO3 | 2 |
 | bus1 | GPIO6 | GPIO7 | 3 |
 
 - Máx. 5 sensores en total; en cada bus, direcciones distintas (A0/A1).
 - Pull-ups externos de 2.2–4.7 kΩ obligatorios (los internos de ~45 kΩ no bastan).
 - Arduino IDE: placa *ESP32C3 Dev Module*, **USB CDC On Boot: Enabled** (si no, no compila: la Super Mini no tiene conversor USB-UART).
 - `arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc firmware/StrideSensorC3`
+- PlatformIO: `pio run -d firmware/StrideSensorC3 -t upload` (config en `firmware/StrideSensorC3/platformio.ini`).
 
 ## Uso
 1. Cargar `firmware/StrideSensor/StrideSensor.ino` con Arduino IDE (placa ESP32).
