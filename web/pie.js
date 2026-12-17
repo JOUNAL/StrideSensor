@@ -1,4 +1,6 @@
 // pie.js — mapa de carga del pie (eje Z) con animación de crecimiento. Port de python/viewer_pie.py
+// y, con set3D(true), la plantilla 3D con cortante (insole3d.js, como el botón 3D de python/viewer_grid.py).
+import { Insole3D } from "./insole3d.js";
 const OUTLINE = [[.50,0],[.70,.02],[.82,.08],[.86,.18],[.84,.32],[.86,.46],[.92,.58],[.98,.68],[.97,.78],
   [.90,.85],[.78,.90],[.64,.94],[.50,.97],[.38,1],[.24,1],[.12,.96],[.05,.87],[.02,.74],[.10,.60],
   [.20,.48],[.22,.36],[.18,.20],[.22,.08],[.34,.02]];
@@ -14,6 +16,7 @@ const DEMO = { largo_mm: 270, ancho_mm: 105, sigma_mm: 25, umbral_mm: 0.05, umbr
            { id: "0:0D", nombre: "Metatarso izq", color: "#ff9f1c", x: 35, y: 185 },
            { id: "0:0E", nombre: "Metatarso der", color: "#22d3ee", x: 82, y: 175 },
            { id: "0:0C", nombre: "Hallux", color: "#a970ff", x: 32, y: 245 }] };
+const FOOT_AXES = { "+x": [1, 0], "-x": [-1, 0], "+y": [0, 1], "-y": [0, -1] };
 const FALLBACK = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4"];   // sensores que no están en el config
 // "1:c" / "1:0C" -> "1:0C"
 export const sensorId = s => { const [b, a] = String(s).split(":"); return `${+b}:${parseInt(a, 16).toString(16).toUpperCase().padStart(2, "0")}`; };
@@ -39,7 +42,7 @@ const dist = (bz, cal) => {
   return cal.coef.reduce((s, c) => s * a ** (-1 / 3) + c, 0) + (cal.offset_mm ?? 0);
 };
 
-export async function initPie({ canvas, status, note, scaleInput, trailBox }) {
+export async function initPie({ canvas, canvas3d, shearInput, status, note, scaleInput, trailBox }) {
   let cfg;
   // web/pie_config.json si existe; si no, el del visor Python (servir desde la raíz del repo)
   for (const url of ["pie_config.json", "../python/pie_config.json"]) {
@@ -52,7 +55,8 @@ export async function initPie({ canvas, status, note, scaleInput, trailBox }) {
   const W = cfg.ancho_mm, L = cfg.largo_mm, fx = x => cfg.pie === "izq" ? W - x : x;
   // idx = posición del sensor en la línea D (undefined si no está conectado); la fija setSensors()
   const pts = cfg.puntos.map(p => ({ ...p, id: sensorId(p.id), color: p.color || "#fff", x: fx(p.x), idx: undefined,
-                                     cal: p.calibracion || cfg.calibracion }));
+                                     cal: p.calibracion || cfg.calibracion,
+                                     ex: FOOT_AXES[p.eje_x ?? "+x"], ey: FOOT_AXES[p.eje_y ?? "+y"] }));
   const n = pts.length;
   let ids = [];
   // nombre y color del i-ésimo sensor detectado
@@ -75,18 +79,23 @@ export async function initPie({ canvas, status, note, scaleInput, trailBox }) {
   const off = document.createElement("canvas"); off.width = nx; off.height = ny;
   const octx = off.getContext("2d");
 
-  let acc = [], recent = [], bzL = [], state = [], base = null, trail = [], cop = null;
+  // acc/recent/lastB guardan { x, y, z } en mT; b0 = campo en la tara, por punto (para el cortante)
+  let acc = [], recent = [], lastB = [], state = [], base = null, b0 = null, trail = [], cop = null;
+  let insole = null, view3d = false;
   const tgt = Array(n).fill(0), inten = Array(n).fill(0), pctT = Array(n).fill(0), pctS = Array(n).fill(0);
 
-  function feed(i, bz, st) {
+  // b = { x, y, z } en mT, o null si la lectura falló
+  function feed(i, b, st) {
     state[i] = st;
-    if (bz === null) return;
-    (acc[i] ??= []).push(bz);
-    const r = (recent[i] ??= []); r.push(bz); if (r.length > 150) r.shift();
+    if (b === null) return;
+    (acc[i] ??= []).push(b);
+    const r = (recent[i] ??= []); r.push(b); if (r.length > 150) r.shift();
   }
-  function reset() { acc = []; recent = []; bzL = []; state = []; base = null; trail = []; cop = null; tgt.fill(0); pctT.fill(0); }
+  const mean = list => ["x", "y", "z"].reduce((o, k) => (o[k] = list.reduce((s, b) => s + b[k], 0) / list.length, o), {});
+  function reset() { acc = []; recent = []; lastB = []; state = []; base = null; b0 = null; trail = []; cop = null; tgt.fill(0); pctT.fill(0); }
   function tare() {
-    base = pts.map(p => { const r = recent[p.idx]; return r?.length ? dist(r.reduce((a, b) => a + b, 0) / r.length, p.cal) : NaN; });
+    b0 = pts.map(p => { const r = recent[p.idx]; return r?.length ? mean(r) : null; });
+    base = b0.map((b, k) => b ? dist(b.z, pts[k].cal) : NaN);
     trail = [];
     note("tara (d sin carga): " + pts.map((p, k) => `${p.nombre}=${base[k].toFixed(2)} mm`).join(", "));
   }
@@ -96,15 +105,15 @@ export async function initPie({ canvas, status, note, scaleInput, trailBox }) {
     const bz = pts.map(p => {
       const i = p.idx, a = acc[i];
       if (i === undefined) return undefined;
-      if (a?.length) { bzL[i] = a.reduce((s, v) => s + v, 0) / a.length; acc[i] = []; }
-      return bzL[i];
+      if (a?.length) { lastB[i] = mean(a); acc[i] = []; }
+      return lastB[i]?.z;
     });
     const full = +scaleInput.value || 3;                  // compresión [mm] que cuenta como 100 %
-    let msg; cop = null; tgt.fill(0); pctT.fill(0);
+    let msg, loads = pts.map(() => 0); cop = null; tgt.fill(0); pctT.fill(0);
     if (!base) msg = "Pulsa Tara con el pie sin carga";
     else {
-      const loads = pts.map((p, r) => {
-        if (p.idx === undefined || state[p.idx] !== "ok" || bz[r] === undefined) return 0;
+      loads = pts.map((p, r) => {
+        if (p.idx === undefined || state[p.idx] !== "ok" || bz[r] === undefined || !Number.isFinite(base[r])) return 0;
         const c = base[r] - dist(bz[r], p.cal);
         return c > cfg.umbral_mm ? c : 0;
       });
@@ -120,6 +129,34 @@ export async function initPie({ canvas, status, note, scaleInput, trailBox }) {
     const now = performance.now();
     while (trail.length && now - trail[0][0] > TRAIL_S * 1000) trail.shift();
     status.textContent = msg;
+    if (view3d) insole.setState(shear(), loads, pctT);
+  }
+
+  // Desplazamiento de la capa superior en cada sensor [mm de dibujo], en ejes del dibujo (como viewer_grid.py):
+  // ΔB = B − B(tara) en ejes del sensor, × signo de Bz (polaridad del imán), rotado a ejes del pie con
+  // eje_x / eje_y y × la sensibilidad del slider (mm por mT, sin calibrar).
+  function shear() {
+    const k = +shearInput.value || 0;
+    return pts.map((p, r) => {
+      const i = p.idx, b = lastB[i], ref = b0?.[r];
+      if (i === undefined || state[i] !== "ok" || !b || !ref) return [0, 0];
+      const sg = Math.sign(ref.z) || 1, dx = (b.x - ref.x) * sg, dy = (b.y - ref.y) * sg;
+      const v = [dx * p.ex[0] + dy * p.ey[0], dx * p.ex[1] + dy * p.ey[1]];
+      if (cfg.pie === "izq") v[0] = -v[0];               // el dibujo del pie izquierdo está espejado en x
+      return [k * v[0], k * v[1]];
+    });
+  }
+
+  // Cambia entre el mapa 2D y la plantilla 3D. Devuelve false si no hay WebGL.
+  function set3D(on) {
+    if (on && !insole) {
+      try {
+        insole = new Insole3D(canvas3d, { W, L, sigma: cfg.sigma_mm, scalePct: cfg.escala_max_pct ?? 100,
+                                          mirror: cfg.pie === "izq", outline: OUTLINE, pts });
+      } catch (e) { note("vista 3D no disponible: " + e.message); return false; }
+    }
+    view3d = on;
+    return true;
   }
 
   // cada fotograma: suaviza (sube rápido, baja lento) y dibuja
@@ -182,5 +219,5 @@ export async function initPie({ canvas, status, note, scaleInput, trailBox }) {
 
   setInterval(update, 33);
   requestAnimationFrame(frame);
-  return { feed, reset, tare, setSensors, label };
+  return { feed, reset, tare, setSensors, label, set3D, resetView: () => insole?.resetView() };
 }

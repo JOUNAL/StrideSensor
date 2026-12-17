@@ -1,9 +1,11 @@
 // simulator.js — se hace pasar por la ESP32: emite líneas con el mismo formato que el serial.
-import { SENS_Z } from "./protocol.js";
+import { SENS_XY, SENS_Z } from "./protocol.js";
 
 // Mismo orden que la ESP32 real (bus 0 y luego bus 1, por dirección):
 // 0:0C hallux, 0:0D metatarso izq, 0:0E metatarso der, 1:0C talón, 1:0F mediopié
 const N = 5;
+// ejes X e Y de cada sensor en ejes del pie (eje_x / eje_y de python/pie_config.json), mismo orden
+const AXES = [[[0, 1], [-1, 0]], [[0, 1], [-1, 0]], [[0, -1], [1, 0]], [[-1, 0], [0, -1]], [[1, 0], [0, 1]]];
 
 function toRaw(lsb, res) {                    // inversa de signed() en protocol.js
   let v;
@@ -54,7 +56,9 @@ export class Simulator {
     const ph = (((now - this.t0) / 1000) / this.stepS) % 1;
     const comp = this.compression(ph);
     const { gain, res } = this.cfg;
-    const kz = (SENS_Z[gain] * 2 ** res) / 1000;
+    const kz = (SENS_Z[gain] * 2 ** res) / 1000, kxy = (SENS_XY[gain] * 2 ** res) / 1000;
+    // cortante en ejes del pie [mT]: hacia atrás al apoyar el talón, hacia delante al despegar
+    const fy = -1.8 * bump(ph, .15, .1) + 2.2 * bump(ph, .78, .12), fx = 0.6 * Math.sin(2 * Math.PI * ph);
     const errS2 = Math.random() < 0.01;       // un error en S2 de vez en cuando
     let line = `D,${Math.round(now * 1000)}`;
     for (let i = 0; i < N; i++) {
@@ -62,7 +66,9 @@ export class Simulator {
       const d = 10 - comp[i];                                          // distancia imán-sensor [mm]
       const bz = 6898 / (d + 5.1) ** 3 + (Math.random() - 0.5) * 0.1;  // mT, ley 1/r³
       const noise = () => Math.round((Math.random() - 0.5) * 8);
-      line += `,0,0,${toRaw(8000, 2)},${toRaw(noise(), res)},${toRaw(noise(), res)},${toRaw(bz / kz, res)}`;
+      const k = this.rest ? 0 : 0.6 * comp[i] / 4.5, [ex, ey] = AXES[i];      // pie -> ejes del sensor
+      const bx = k * (fx * ex[0] + fy * ex[1]), by = k * (fx * ey[0] + fy * ey[1]);
+      line += `,0,0,${toRaw(8000, 2)},${toRaw(bx / kxy + noise(), res)},${toRaw(by / kxy + noise(), res)},${toRaw(bz / kz, res)}`;
     }
     this.onLine(line);
   }

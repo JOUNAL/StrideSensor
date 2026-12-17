@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-viewer.py — Visor en tiempo real para firmware/StrideSensor (1 a 4 MLX90393) y firmware/StrideSensorC3 (1 a 5).
+viewer.py — Visor en tiempo real para firmware/StrideSensor y firmware/StrideSensorC3 (1 a 5 MLX90393).
 
   - Grafica Bx, By, Bz [mT] de todos los sensores, con líneas del rango de la config.
   - Zoom: "Ventana" fija los segundos visibles; la rueda del ratón hace zoom en Y
@@ -148,7 +148,8 @@ class Viewer(QtWidgets.QMainWindow):
         self.last = []                     # por sensor: (Bx, By, Bz, estado)
         self.last_err_log = {}
         self.err_count = {}
-        self.frames, self.rate_t, self.rate = 0, time.time(), 0.0
+        self.rate = RateMeter()
+        self.rate_t = time.time()
 
         # ---- gráficas
         glw = pg.GraphicsLayoutWidget()
@@ -198,7 +199,9 @@ class Viewer(QtWidgets.QMainWindow):
         self.chk_pause.toggled.connect(self.set_paused)
         zl.addWidget(self.chk_pause)
         pl.addWidget(zoom)
-        self.lbl_rate = QtWidgets.QLabel("—")
+        self.lbl_rate = QtWidgets.QLabel("Fs —")
+        self.lbl_rate.setToolTip("Frecuencia de muestreo medida con el reloj de la ESP (t_us de cada línea D), "
+                                 "no con la llegada al PC. Hueco = intervalo > 1.5 × la mediana.")
         pl.addWidget(self.lbl_rate)
 
         box = QtWidgets.QGroupBox("Configuración")
@@ -345,7 +348,7 @@ class Viewer(QtWidgets.QMainWindow):
             self.wrap += 1 << 32
         self.last_us = t_us
         t = (t_us + self.wrap - self.t0) / 1e6
-        self.frames += 1
+        self.rate.add(t_us)
 
         for i in range(n):
             sm, rm, *raw = (int(v) for v in fields[2 + 6 * i: 8 + 6 * i])
@@ -420,9 +423,56 @@ class Viewer(QtWidgets.QMainWindow):
 
         now = time.time()
         if now - self.rate_t >= 1.0:
-            self.rate = self.frames / (now - self.rate_t)
-            self.frames, self.rate_t = 0, now
-            self.lbl_rate.setText(f"{self.rate:.0f} muestras/s por sensor")
+            self.rate_t = now
+            self.lbl_rate.setText(self.rate.text())
+
+
+class RateMeter:
+    """Frecuencia de muestreo REAL, medida con el t_us que pone la ESP en cada línea D.
+
+    No depende de cuándo llegan las líneas al PC (por WiFi llegan en lotes). Un hueco es un
+    intervalo de más de 1.5 veces la mediana: líneas perdidas en el camino o el firmware
+    ocupado en otra cosa (recuperar un bus, atender un comando...).
+    """
+
+    def __init__(self, span_s=2.0):
+        self.span = span_s * 1e6
+        self.t = deque()
+        self.last = self.wrap = 0
+
+    def add(self, t_us):
+        if self.t and t_us < self.last:
+            if self.last - t_us > 1 << 31:            # micros() dio la vuelta (~71 min)
+                self.wrap += 1 << 32
+            else:                                     # la ESP se reinició
+                self.t.clear()
+                self.wrap = 0
+        self.last = t_us
+        self.t.append(t_us + self.wrap)
+        while self.t[-1] - self.t[0] > self.span:
+            self.t.popleft()
+
+    def stats(self):
+        """(fs [Hz], periodo mediano [ms], desviación [ms], máx [ms], % huecos) o None."""
+        if len(self.t) < 3:
+            return None
+        ts = list(self.t)
+        dt = [b - a for a, b in zip(ts, ts[1:])]
+        med = sorted(dt)[len(dt) // 2] or 1
+        mean = sum(dt) / len(dt)
+        sd = math.sqrt(sum((d - mean) ** 2 for d in dt) / len(dt))
+        missing = sum(round(d / med) - 1 for d in dt if d > 1.5 * med)
+        fs = 1e6 * len(dt) / (ts[-1] - ts[0])
+        return fs, med / 1e3, sd / 1e3, max(dt) / 1e3, 100 * missing / (len(dt) + missing)
+
+    def text(self, short=False):
+        s = self.stats()
+        if s is None:
+            return "Fs —"
+        fs, med, sd, mx, gaps = s
+        if short:
+            return f"Fs {fs:.0f} Hz"
+        return f"Fs real {fs:.1f} Hz · Δt {med:.2f} ± {sd:.2f} ms (máx {mx:.1f}) · huecos {gaps:.1f} %"
 
 
 def find_port():

@@ -1,24 +1,27 @@
 # StrideSensor — MLX90393 + ESP32
 
 ## Archivos
-- `firmware/StrideSensor/StrideSensor.ino`: detecta de 1 a 4 MLX90393 en los dos buses I2C, los configura, mide y envía los valores **crudos** con sus status bytes.
+- `firmware/StrideSensor/StrideSensor.ino`: detecta de 1 a 5 MLX90393 en los dos buses I2C, los configura, mide y envía los valores **crudos** con sus status bytes.
 - `firmware/StrideSensorC3/StrideSensorC3.ino`: misma función y mismo protocolo para **ESP32-C3 Super Mini**, de 1 a 5 sensores en dos buses I2C por software (ver abajo).
+- `firmware/StrideSensorWiFi/`, `firmware/StrideSensorC3WiFi/`: **versión WiFi** de los dos firmwares anteriores; la ESP crea su red y sirve el visor web al teléfono (ver "Visor web por WiFi").
 - `python/viewer.py`: gráficas en tiempo real, cambio de configuración, estado por sensor y registro de mensajes del ESP32.
 - `python/viewer_pie.py`: mapa de calor de la carga en el pie (ver abajo).
 - `python/viewer_grid.py`: grilla 2x3 con el pie (mapa 2D o plantilla 3D) y una tarjeta por sensor con Bx/By/Bz y la distancia (ver abajo).
 - `python/insole3d.py`: plantilla 3D en OpenGL que usa `viewer_grid.py` (`python python/insole3d.py` la muestra sola con una pisada simulada).
-- `web/`: el mismo visor (señales + carga en el pie) en el navegador, con simulador y conexión USB por Web Serial (ver `web/README.md`).
+- `web/`: el mismo visor (señales + carga en el pie en 2D o en la plantilla 3D) en el navegador, con simulador y conexión USB por Web Serial (ver `web/README.md`).
 - `banco_calibracion/`: banco de calibración con motor paso a paso (independiente, ver su README).
 
 ## Conexión
 Todos los sensores: VDD y CS a 3V3, GND común.
 
-| Bus | SDA | SCL |
-|---|---|---|
-| `Wire` (bus0) | GPIO21 | GPIO22 |
-| `Wire1` (bus1) | GPIO23 | GPIO4 |
+| Bus | SDA | SCL | Sensores previstos |
+|---|---|---|---|
+| `Wire` (bus0) | GPIO21 | GPIO22 | 3: hallux 0x0C, metatarso izq 0x0D, metatarso der 0x0E |
+| `Wire1` (bus1) | GPIO23 | GPIO4 | 2: talón 0x0C, mediopié 0x0F |
 
-- Se buscan sensores en 0x0C–0x1B en ambos buses (máx. 4). Dos sensores en el mismo bus necesitan direcciones distintas (A0/A1).
+Es el mismo reparto por bus y dirección que en la C3, así que `pie_config.json` sirve para las dos placas.
+
+- Se buscan sensores en 0x0C–0x1B en ambos buses (máx. 5). Dos sensores en el mismo bus necesitan direcciones distintas (A0/A1).
 - Pull-ups de 4.7 kΩ en SDA/SCL de cada bus si el breakout no los trae.
 
 ### ESP32-C3 Super Mini (`StrideSensorC3`)
@@ -40,12 +43,55 @@ La C3 tiene un solo controlador I2C, así que los dos buses se manejan por softw
 2. `pip install -r python/requirements.txt`
 3. `python python/viewer.py` (o `--port COM5`)
 
+## Visor web (`web/`)
+No necesita instalar nada más que Python (solo para servir los archivos). Detalles en `web/README.md`.
+
+### En el mismo PC
+1. Desde la **raíz del repo**: `python -m http.server 8000` (no abrir `index.html` con doble clic: con `file://` no cargan los módulos JS ni `pie_config.json`).
+2. Abrir `http://localhost:8000/web/` en **Chrome o Edge**.
+3. Elegir la fuente en la barra superior:
+   - **Simulador**: datos sintéticos, sin hardware.
+   - **USB**: conectar la ESP32 por cable y elegir el puerto. Cerrar antes el visor Python (el puerto no se comparte).
+
+### En un teléfono (u otro equipo de la red)
+1. PC y teléfono en la **misma red WiFi**.
+2. En el PC, desde la raíz del repo: `python -m http.server 8000 --bind 0.0.0.0`
+3. Averiguar la IP del PC: `ipconfig` (Windows) o `ip addr` / `hostname -I` (Linux), p. ej. `192.168.1.50`.
+4. En el teléfono abrir `http://192.168.1.50:8000/web/`.
+5. Si no carga, permitir Python / el puerto 8000 en el firewall del PC (en Windows, aceptar el aviso marcando "redes privadas"), o comprobar que la red no aísla a los clientes (redes de invitados, eduroam, etc.).
+
+Limitaciones en el teléfono:
+- **USB no funciona**: Web Serial exige `localhost` o HTTPS y aquí la página se abre por `http://<IP>` (además, en navegadores móviles el soporte es limitado o nulo). La ESP32 por cable va conectada al PC y se ve desde el PC.
+- **Simulador** funciona igual que en el PC.
+- Para ver la ESP32 real en el teléfono, usar la versión WiFi del firmware (siguiente apartado).
+
+### Visor web por WiFi, servido por la propia ESP (sin PC)
+Firmwares `firmware/StrideSensorWiFi` (ESP32) y `firmware/StrideSensorC3WiFi` (C3 Super Mini). Hacen lo mismo que los originales, con el mismo cableado y el mismo protocolo; además crean una red WiFi, sirven la página web desde la ESP y mandan los datos por WebSocket. El serial sigue funcionando igual, así que los visores Python también sirven con ellos. Los firmwares originales no se tocaron.
+
+1. Cargar el firmware:
+   - PlatformIO: `pio run -d firmware/StrideSensorC3WiFi -t upload` (o `firmware/StrideSensorWiFi`).
+   - Arduino IDE: abrir el `.ino` de la carpeta, con la misma configuración de placa que el firmware original. No necesita librerías extra.
+2. En el teléfono, conectarse a la red **`StrideSensor`** (ESP32) o **`StrideSensorC3`** (C3). La clave es `stridesensor`. El teléfono avisará de que la red no tiene internet: hay que quedarse conectado igual.
+3. Abrir **`http://192.168.4.1`**. La página entra sola en modo **WiFi**.
+
+- Un solo navegador a la vez: si se conecta otro, el anterior se desconecta.
+- **Estadísticas del WiFi** (debajo de las gráficas): cada segundo la ESP manda, solo por WebSocket, una línea `W,<ms>,<D hechas>,<D enviadas>,<D descartadas>,<bytes enviados>,<rssi>,<chip>`. La página la muestra así: `WiFi (ESP32-C3): la ESP mide 310 Hz · llegan 305 Hz · descartadas 1.6 % · 45 kB/s · señal −52 dBm`.
+  - *mide*: muestras por segundo que hace la ESP con el WiFi activo.
+  - *llegan*: las que recibe el teléfono.
+  - *descartadas*: las que la ESP no pudo enviar.
+  - Para elegir placa, comparar estas cifras entre el ESP32 (el WiFi va en el otro núcleo) y el C3 (un solo núcleo, compartido con el WiFi), con la misma configuración del sensor y a la misma distancia. Para ver cuánto le quita el WiFi al muestreo, comparar *mide* con el *Fs real* que da el firmware USB.
+- Si el WiFi no da abasto, la ESP descarta lotes de líneas enteros y lo avisa en *Mensajes* (`#WiFi: … bytes descartados`).
+- Para usar la red de casa en vez de la red propia de la ESP, definir `WIFI_STA_SSID` / `WIFI_STA_PASS` en `WebLink.h`. La IP sale por el serial y también se puede abrir `http://stridesensor.local`. Si no logra conectar en 15 s, la ESP crea su propia red.
+- La página va **embebida** en el firmware (`web_files.h`, en gzip). Si cambias algo en `web/` o en `python/pie_config.json`, ejecuta `python firmware/web_embed.py` antes de compilar con Arduino IDE (PlatformIO lo hace solo).
+- C3 Super Mini: la potencia de WiFi se baja a 8.5 dBm porque, con la máxima, a muchas de estas placas no se les puede conectar nada por su antena. El alcance es de unos pocos metros.
+
 ## Visor
 - Bx, By, Bz en mT de todos los sensores; líneas discontinuas = rango de la config actual.
 - Tabla por sensor: Bz, |B| y estado:
   - `OK`
   - `SAT`: algún eje al ≥98 % del rango de salida → subir rango (bajar GAIN o subir RES).
   - `ERR SM …` / `ERR RM …`: el sensor rechazó la medida o no respondió, con el status byte decodificado.
+- **Fs real** (también en `viewer_pie.py`, `viewer_grid.py` y la web): frecuencia de muestreo medida con el `t_us` de la ESP, no con la llegada al PC, en los últimos 2 s. Se muestra con el intervalo mediano ± su desviación, el intervalo máximo y el % de **huecos** (intervalos de más de 1.5 veces la mediana: líneas perdidas, sobre todo por WiFi, o el firmware ocupado recuperando un bus o atendiendo un comando).
 - Configuración GAIN / RES / OSR / DIG_FILT con vista previa de sensibilidad, rango y tiempo de conversión.
 - **Mensajes del ESP32**: todo lo que envía el firmware, más los errores de lectura (máx. 1 línea/s por sensor, con los datos crudos). Botón **Copiar** para pegarlo al depurar.
 - Campo de comando para enviar comandos a mano.

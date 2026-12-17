@@ -27,7 +27,7 @@ import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtWidgets
 
-from viewer import LIMIT, SENS_Z, Reader, find_port, sensor_id, signed, status_text
+from viewer import LIMIT, SENS_Z, RateMeter, Reader, find_port, sensor_id, signed, status_text
 
 HERE = Path(__file__).resolve().parent
 TRAIL_S = 2.0          # duración de la estela del COP
@@ -105,6 +105,7 @@ class PieViewer(QtWidgets.QMainWindow):
         self.base = None           # distancia [mm] en la tara, por punto
         self.state = []
         self.trail = deque()
+        self.rate, self.rate_t = RateMeter(), 0.0
         self.note_cal = cfg["calibracion"].get("fuente", "")
 
         # ---- mapa
@@ -144,6 +145,10 @@ class PieViewer(QtWidgets.QMainWindow):
         pl.addWidget(btn)
         self.lbl = QtWidgets.QLabel("Esperando sensores…")
         pl.addWidget(self.lbl)
+        self.lbl_rate = QtWidgets.QLabel("Fs —")
+        self.lbl_rate.setToolTip("Frecuencia de muestreo medida con el reloj de la ESP (t_us de cada línea D), "
+                                 "no con la llegada al PC. Hueco = intervalo > 1.5 × la mediana.")
+        pl.addWidget(self.lbl_rate)
         self.table = QtWidgets.QTableWidget(len(self.points), 6)
         self.table.setHorizontalHeaderLabels(["Punto", "Bz [mT]", "d [mm]", "Compresión [mm]", "%", "Estado"])
         self.table.horizontalHeader().setStretchLastSection(True)
@@ -217,6 +222,7 @@ class PieViewer(QtWidgets.QMainWindow):
         elif line.startswith("D,"):
             if len(f) != 2 + 6 * self.n_sens:
                 return
+            self.rate.add(int(f[1]))
             g, r = self.cfg_sensor[:2]
             sz = SENS_Z[g] * 2 ** r / 1000
             for i in range(self.n_sens):
@@ -238,6 +244,9 @@ class PieViewer(QtWidgets.QMainWindow):
                 self.on_line(self.reader.lines.get_nowait())
             except (ValueError, IndexError) as e:
                 self.note(f"línea no válida ({e})")
+        if time.time() - self.rate_t >= 1.0:
+            self.rate_t = time.time()
+            self.lbl_rate.setText(self.rate.text())
         if not self.n_sens:
             return
 

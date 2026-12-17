@@ -35,6 +35,10 @@ export function parseLine(line) {
     }
     return { type: "data", tUs: +f[1], sensors };
   }
+  if (f[0] === "W" && f.length >= 8) {  // estadísticas del enlace WiFi (solo firmwares *WiFi, solo por WebSocket)
+    const [ms, made, sent, drop, bytes, rssi] = f.slice(1, 7).map(Number);
+    return { type: "wifi", ms, made, sent, drop, bytes, rssi, chip: f.slice(7).join(",") };
+  }
   return { type: "msg", text: line };   // ruido o texto desconocido
 }
 

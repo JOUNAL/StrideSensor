@@ -76,7 +76,13 @@ select,input:not([type=range]):not([type=checkbox]){font:inherit;padding:7px;bor
 .btn:disabled{opacity:.35;cursor:not-allowed}.btn.ghost{background:transparent;color:var(--ink);border:1px solid var(--line);font-weight:400}
 #log{height:220px;overflow:auto;font:12px ui-monospace,Consolas,monospace;white-space:pre-wrap;background:#05080c;border-radius:10px;padding:10px;margin:0 0 10px}
 .row{display:flex;gap:8px}.row input{flex:1;min-width:0}
-#pieStatus{font-size:13px;color:var(--muted)}
+/* vista 3D: sin la inclinación de la portada */
+#pie3d{display:none;width:min(92vw,760px);height:min(78vh,720px);touch-action:none;cursor:grab}
+#pie3d:active{cursor:grabbing}
+.stage.v3d .foot{transform:none}.stage.v3d .mega{opacity:.1}.stage.v3d #pie{display:none}.stage.v3d #pie3d{display:block}
+.stage:not(.v3d) .only3d,.stage.v3d .only2d{display:none}
+.help{color:var(--muted);font-size:12px;line-height:1.4}.row .btn{flex:1}
+#pieStatus,#fs,#wifiStats{font-size:13px;color:var(--muted)}#fs,#wifiStats{font-variant-numeric:tabular-nums}
 
 /* aparición al bajar */
 .reveal{opacity:0;transform:translateY(60px) scale(.97);filter:blur(10px);
@@ -89,6 +95,8 @@ select,input:not([type=range]):not([type=checkbox]){font:inherit;padding:7px;bor
   .hud.left{top:70px}.hud.left .cards{display:flex;overflow-x:auto}.hud .card{min-width:128px}
   .hud.right{top:auto;bottom:34px}
   #pie{height:min(50vh,520px)}
+  #pie3d{height:min(50vh,520px)}
+  .hud .help{display:none}
 }
 @media (prefers-reduced-motion:reduce){
   .reveal{transition:none;opacity:1;transform:none;filter:none}.aurora{animation:none}
@@ -109,14 +117,18 @@ select,input:not([type=range]):not([type=checkbox]){font:inherit;padding:7px;bor
   <div class="stage" id="stage">
     <div class="aurora"></div>
     <h1 class="mega">Stride<br>Sensor</h1>
-    <div class="foot"><canvas id="pie"></canvas></div>
+    <div class="foot"><canvas id="pie"></canvas><canvas id="pie3d" aria-label="Plantilla 3D: arrastrar para girar, Ctrl+rueda o pellizcar para zoom"></canvas></div>
     <aside class="hud left"><div class="cards" id="cards"></div></aside>
     <aside class="hud right"><div class="panel glass">
       <h3>Carga del pie</h3>
       <div class="form" style="grid-template-columns:1fr;gap:10px">
         <button class="btn" id="tare">Tara (pie sin carga)</button>
-        <label>Compresión máxima <input type="range" id="scale" min="0.5" max="8" step="0.1" value="3" aria-label="Compresión máxima en mm"></label>
-        <label class="in"><input type="checkbox" id="trail"> Estela del centro de presión</label>
+        <label class="only2d">Compresión máxima <input type="range" id="scale" min="0.5" max="8" step="0.1" value="3" aria-label="Compresión máxima en mm"></label>
+        <label class="in only2d"><input type="checkbox" id="trail"> Estela del centro de presión</label>
+        <div class="row"><button class="btn ghost" id="v3d" aria-pressed="false">Vista 3D</button><button class="btn ghost only3d" id="iso">Vista iso</button></div>
+        <label class="only3d">Sensibilidad cortante <span id="shearVal">10 mm/mT</span>
+          <input type="range" id="shear" min="0" max="40" step="1" value="10" aria-label="Sensibilidad del cortante en mm por mT"></label>
+        <small class="only3d help">Sin calibrar: mm dibujados por cada mT de cambio en Bx/By desde la tara. Arrastrar = girar · Ctrl+rueda o pellizcar = zoom</small>
         <span id="pieStatus"></span>
       </div></div></aside>
     <div class="hint">Baja para explorar</div>
@@ -129,6 +141,8 @@ select,input:not([type=range]):not([type=checkbox]){font:inherit;padding:7px;bor
     <figure><figcaption>Bx<small>mT</small></figcaption><canvas id="c0"></canvas></figure>
     <figure><figcaption>By<small>mT</small></figcaption><canvas id="c1"></canvas></figure>
     <figure><figcaption>Bz<small>mT · últimos 10 s</small></figcaption><canvas id="c2"></canvas></figure>
+    <div id="fs" title="Frecuencia de muestreo medida con el reloj de la ESP (t_us de cada línea D), no con la llegada al navegador. Hueco = intervalo &gt; 1.5 × la mediana.">Fs —</div>
+    <div id="wifiStats" hidden title="Línea W del firmware WiFi, cada segundo. Mide = líneas D que produjo la ESP; llegan = las que recibió esta página; descartadas = las que la ESP no pudo enviar."></div>
   </div>
 </section>
 

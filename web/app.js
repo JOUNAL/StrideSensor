@@ -2,6 +2,7 @@
 import { parseLine, toMilliTesla, signed, SENS_XY, SENS_Z, LIMIT } from "./protocol.js";
 import { Simulator } from "./simulator.js";
 import { initPie } from "./pie.js";
+import { RateMeter } from "./rate.js";
 
 const WINDOW = 10;                       // segundos visibles
 const $ = s => document.querySelector(s);
@@ -11,7 +12,9 @@ const color = n => css.getPropertyValue(n).trim();
 let cfg = { gain: 0, res: 2, osr: 0, filt: 2 };
 let pie = null;
 let ids = [], labels = [];               // por sensor detectado: "bus:addr" y { name, color } (de pie_config.json)
-let nSens = 0, t0 = null, tPrev = 0, tWrap = 0, frames = [], last = [], lastErr = [], count = 0, source = null;
+let nSens = 0, t0 = null, tPrev = 0, tWrap = 0, frames = [], last = [], lastErr = [], source = null;
+const rate = new RateMeter();   // Fs real, con el reloj de la ESP
+let wPrev = null, dRecv = 0;      // última línea W y líneas D recibidas desde entonces
 
 // ---------- registro de mensajes
 function note(text) {
@@ -28,6 +31,7 @@ function onLine(raw) {
   if (!m) return;
   if (m.type === "msg") return note(m.text);
   if (m.type === "bad") return note("línea no válida: " + m.line);
+  if (m.type === "wifi") return onWifiStats(m);
 
   if (m.type === "sensors") {
     nSens = m.sensors.length; frames = []; t0 = null;
@@ -44,6 +48,7 @@ function onLine(raw) {
     if (t0 !== null && m.tUs < tPrev) tWrap += 2 ** 32;    // micros() de 32 bits da la vuelta cada ~71 min
     tPrev = m.tUs;
     const tUs = m.tUs + tWrap;
+    rate.add(tUs); dRecv++;
     if (t0 === null) t0 = tUs;
     const t = (tUs - t0) / 1e6;
     const v = m.sensors.map((s, i) => {
@@ -55,13 +60,26 @@ function onLine(raw) {
       }
       const b = toMilliTesla(s.raw, cfg);
       const sat = ["x", "y", "z"].some(k => Math.abs(signed(s.raw[k], cfg.res)) >= 0.98 * LIMIT[cfg.res]);
-      last[i] = { ...b, state: sat ? "sat" : "ok" }; pie?.feed(i, b.z, sat ? "sat" : "ok");
+      last[i] = { ...b, state: sat ? "sat" : "ok" }; pie?.feed(i, b, sat ? "sat" : "ok");
       return b;
     });
     frames.push({ t, v });
     while (frames.length && frames[0].t < t - WINDOW - 1) frames.shift();
-    count++;
   }
+}
+
+// ---------- estadísticas del enlace WiFi (línea W, una por segundo)
+// "mide" = líneas D que produjo la ESP; "llegan" = las que recibió esta página; "descarta" = las que la ESP
+// no pudo mandar porque el WiFi no daba abasto. Los contadores son acumulados: se usan diferencias.
+function onWifiStats(w) {
+  const p = wPrev; wPrev = w;
+  const recv = dRecv; dRecv = 0;
+  if (!p || w.ms <= p.ms || w.made < p.made) return;          // primera línea o reconexión
+  const s = (w.ms - p.ms) / 1000, made = w.made - p.made, drop = w.drop - p.drop;
+  $("#wifiStats").hidden = false;
+  $("#wifiStats").textContent = `WiFi (${w.chip}): la ESP mide ${(made / s).toFixed(1)} Hz · llegan ${(recv / s).toFixed(1)} Hz`
+    + ` · descartadas ${made ? (100 * drop / made).toFixed(1) : "0.0"} %`
+    + ` · ${((w.bytes - p.bytes) / s / 1024).toFixed(1)} kB/s · señal ${w.rssi ? w.rssi + " dBm" : "—"}`;
 }
 
 // ---------- fuentes de datos
@@ -108,7 +126,7 @@ function serialSource() {
   };
 }
 
-// WiFi: WebSocket en ws://<host>/ws (requiere firmware con servidor WebSocket; el actual solo usa USB)
+// WiFi: WebSocket en ws://<host>/ws (firmware/StrideSensorWiFi o StrideSensorC3WiFi)
 function wsSource() {
   const host = location.hostname && !["localhost", "127.0.0.1"].includes(location.hostname) ? location.host : "192.168.4.1";
   const ws = new WebSocket(`ws://${host}/ws`);
@@ -121,7 +139,7 @@ function wsSource() {
 
 function setMode(mode) {
   source?.stop();
-  nSens = 0; ids = []; labels = []; frames = []; t0 = null; tWrap = 0; buildCards(); pie?.reset();
+  nSens = 0; ids = []; labels = []; frames = []; t0 = null; tWrap = 0; rate.reset(); wPrev = null; dRecv = 0; $("#wifiStats").hidden = true; buildCards(); pie?.reset();
   for (const [id, m] of [["#mSim", "sim"], ["#mUsb", "usb"], ["#mWifi", "wifi"]]) $(id).setAttribute("aria-pressed", mode === m);
   if (mode === "sim") {
     const sim = new Simulator(onLine); sim.start(); source = sim; setStatus(true, "Simulador");
@@ -218,7 +236,7 @@ function draw() {
 }
 
 setInterval(updateCards, 100);
-setInterval(() => { $("#rate").textContent = nSens ? `${count} muestras/s` : ""; count = 0; }, 1000);
+setInterval(() => { $("#rate").textContent = nSens ? rate.text(true) : ""; $("#fs").textContent = nSens ? rate.text() : "Fs —"; }, 1000);
 // ---------- vistas y tara
 // scroll: la portada cambia con el avance (--p, --q, --r) y las secciones aparecen al llegar
 const hero = $("#hero"), stage = $("#stage"), clamp = v => Math.max(0, Math.min(1, v));
@@ -235,5 +253,18 @@ $("#tare").onclick = async () => {
   if (source instanceof Simulator) { source.rest = true; await new Promise(r => setTimeout(r, 1700)); pie.tare(); source.rest = false; }
   else pie.tare();
 };
-pie = await initPie({ canvas: $("#pie"), status: $("#pieStatus"), note, scaleInput: $("#scale"), trailBox: $("#trail") });
-syncForm(); buildCards(); setMode("sim"); draw();
+pie = await initPie({ canvas: $("#pie"), canvas3d: $("#pie3d"), shearInput: $("#shear"), status: $("#pieStatus"), note,
+                     scaleInput: $("#scale"), trailBox: $("#trail") });
+// vista 3D: misma carga + cortante (ΔBx/ΔBy desde la tara)
+$("#v3d").onclick = () => {
+  const on = $("#v3d").getAttribute("aria-pressed") !== "true";
+  if (!pie.set3D(on)) return;
+  $("#v3d").setAttribute("aria-pressed", on);
+  $("#v3d").textContent = on ? "Vista 2D" : "Vista 3D";
+  stage.classList.toggle("v3d", on);
+};
+$("#iso").onclick = () => pie.resetView();
+$("#shear").oninput = e => $("#shearVal").textContent = e.target.value + " mm/mT";
+// Si la página la sirve la propia ESP (firmware *WiFi), conectarse a ella directamente.
+const onEsp = await fetch("esp", { cache: "no-store" }).then(r => r.ok).catch(() => false);
+syncForm(); buildCards(); setMode(onEsp ? "wifi" : "sim"); draw();

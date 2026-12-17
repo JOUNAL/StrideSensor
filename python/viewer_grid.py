@@ -23,18 +23,18 @@ Uso:
 """
 
 import argparse
-import bisect
 import json
 import math
 import time
 from collections import deque
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
-from viewer import LIMIT, SENS_XY, SENS_Z, Reader, find_port, sensor_id, signed, status_text
+from viewer import LIMIT, SENS_XY, SENS_Z, RateMeter, Reader, find_port, sensor_id, signed, status_text
 from viewer_pie import FOOT_OUTLINE, GRID_MM, distance_mm, inside_polygon
 
 try:
@@ -265,7 +265,7 @@ class GridViewer(QtWidgets.QMainWindow):
         self.base = None           # distancia [mm] en la tara, por punto
         self.b0 = None             # (Bx, By, Bz) en la tara, por punto
         self.trail = deque()
-        self.frames, self.rate_t = 0, time.time()
+        self.rate, self.rate_t = RateMeter(), time.time()
 
         # ---- barra superior
         central = QtWidgets.QWidget()
@@ -279,6 +279,12 @@ class GridViewer(QtWidgets.QMainWindow):
         self.lbl_status = QtWidgets.QLabel("Esperando sensores…")
         self.lbl_status.setObjectName("muted")
         top.addWidget(self.lbl_status, 1)
+        self.lbl_rate = QtWidgets.QLabel("Fs —")
+        self.lbl_rate.setObjectName("muted")
+        self.lbl_rate.setToolTip("Frecuencia de muestreo medida con el reloj de la ESP (t_us de cada línea D), "
+                                 "no con la llegada al PC. Hueco = intervalo > 1.5 × la mediana.")
+        top.addWidget(self.lbl_rate)
+        top.addSpacing(16)
         top.addWidget(QtWidgets.QLabel("Ventana"))
         self.spin_win = QtWidgets.QDoubleSpinBox(suffix=" s", decimals=1, singleStep=0.5)
         self.spin_win.setRange(0.2, WINDOW_MAX_S)
@@ -541,7 +547,7 @@ class GridViewer(QtWidgets.QMainWindow):
             self.wrap += 1 << 32
         self.last_us = t_us
         t = (t_us + self.wrap - self.t0) / 1e6
-        self.frames += 1
+        self.rate.add(t_us)
         for i in range(n):
             sm, rm, *raw = (int(v) for v in f[2 + 6 * i: 8 + 6 * i])
             d = self.data[i]
@@ -569,9 +575,8 @@ class GridViewer(QtWidgets.QMainWindow):
                 self.note(f"línea no válida: {line}")
         now = time.time()
         if now - self.rate_t >= 1.0:
-            self.setWindowTitle(self.windowTitle().split("  ·")[0]
-                                + f"  ·  {self.frames / (now - self.rate_t):.0f} muestras/s")
-            self.frames, self.rate_t = 0, now
+            self.rate_t = now
+            self.lbl_rate.setText(self.rate.text())
         if not self.n_sens:
             return
 
@@ -583,10 +588,12 @@ class GridViewer(QtWidgets.QMainWindow):
                 i = p["idx"]
                 if i is None or not self.data[i][0]:
                     continue
-                t = list(self.data[i][0])
-                start = bisect.bisect_left(t, t[-1] - win)
+                # solo las muestras de la ventana, contadas desde el final (sin copiar todo el historial)
+                t0 = self.data[i][0][-1] - win
+                n = next((k for k, v in enumerate(reversed(self.data[i][0])) if v < t0), len(self.data[i][0]))
+                t = list(islice(reversed(self.data[i][0]), n))[::-1]
                 for k, fp in enumerate(c["plots"]):
-                    fp.update(t[start:], list(self.data[i][k + 1])[start:])
+                    fp.update(t, list(islice(reversed(self.data[i][k + 1]), n))[::-1])
                 t_end = t[-1] if t_end is None else max(t_end, t[-1])
             if t_end is not None:
                 self.field_plots[0].plot.setXRange(t_end - win, t_end, padding=0)   # el resto está enlazado

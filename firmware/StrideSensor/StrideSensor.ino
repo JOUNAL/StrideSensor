@@ -1,5 +1,5 @@
 /*
-  StrideSensor.ino — ESP32 + 1 a 4 MLX90393 por I2C
+  StrideSensor.ino — ESP32 + 1 a 5 MLX90393 por I2C
   ---------------------------------------------------
   El firmware solo hace lo mínimo: configura los sensores, mide y envía los
   valores CRUDOS junto con los status bytes. Toda la conversión a mT, la
@@ -7,9 +7,11 @@
   (python/viewer.py). Así ninguna lectura se descarta en silencio.
 
   Conexiones (ESP32 DevKit). Todos los sensores: VDD y CS -> 3V3, GND -> GND.
-      Bus 0 (Wire) : SDA GPIO21, SCL GPIO22
-      Bus 1 (Wire1): SDA GPIO23, SCL GPIO4
-  Se buscan sensores en 0x0C-0x1B en ambos buses (máx. 4 en total). Dos
+      Bus 0 (Wire) : SDA GPIO21, SCL GPIO22   hallux 0x0C, metatarso izq 0x0D, metatarso der 0x0E
+      Bus 1 (Wire1): SDA GPIO23, SCL GPIO4    talón 0x0C, mediopié 0x0F
+      (mismo reparto que firmware/StrideSensorC3; posiciones y colores en python/pie_config.json,
+       por <bus>:<addr>)
+  Se buscan sensores en 0x0C-0x1B en ambos buses (máx. 5 en total). Dos
   sensores en el mismo bus necesitan direcciones distintas (A0/A1).
 
   Serial 921600 baud, líneas terminadas en '\n'.
@@ -37,7 +39,7 @@
 #define I2C_FREQ    100000   // por defecto; 400 kHz (comando 'i2c 400') necesita pull-ups externos de 2.2-4.7k
 #define I2C_TIMEOUT_MS 5     // un bus colgado no bloquea el loop más de esto
 #define RECOVERY_FAILS 3     // ciclos seguidos sin respuesta antes de liberar el bus (máx. 1 vez/s)
-#define MAX_SENS    4
+#define MAX_SENS    5
 
 // Comandos (datasheet, tabla 11)
 #define CMD_SM 0x30
@@ -295,7 +297,7 @@ void loop() {
   }
 
   // Salida: D,t, y por sensor sm,rm,T,X,Y,Z (crudos, big-endian, orden T X Y Z del datasheet)
-  char line[200];
+  char line[240];
   int n = snprintf(line, sizeof(line), "D,%lu", (unsigned long)t);
   for (int i = 0; i < nSens; i++) {
     uint8_t *b = buf[i];

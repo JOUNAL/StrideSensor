@@ -18,7 +18,9 @@ from pathlib import Path
 import numpy as np
 import pyqtgraph as pg
 import pyqtgraph.opengl as gl
+from pyqtgraph.opengl.GLViewWidget import GLViewMixin
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
+from pyqtgraph.opengl.GLViewWidget import QtOpenGL   # QtOpenGL del binding que use pyqtgraph
 
 from viewer_pie import FOOT_OUTLINE
 
@@ -29,6 +31,9 @@ KZ = 6.0             # mm de dibujo por mm de compresión
 NV, NU = 90, 26      # resolución de la malla (largo x ancho)
 BG = "#141a21"
 CMAP = pg.ColorMap([0, 0.25, 0.6, 1.0], ["#3a4658", "#7b3fbf", "#f0642c", "#ffe45c"])
+# GLMeshItem: indexado y sin normales (no hay shader de iluminación). Con smooth=False pyqtgraph
+# expande la malla por cara y calcula normales en cada fotograma; el resultado visual es el mismo.
+MESH = dict(smooth=True, computeNormals=False)
 LIGHT = np.array([0.45, -0.55, 0.70])
 LIGHT /= np.linalg.norm(LIGHT)
 
@@ -50,11 +55,28 @@ def side_chains(outline):
     return a, b
 
 
-class Insole3D(gl.GLViewWidget):
+class Insole3D(QtWidgets.QWidget):
+    """Widget de la plantilla 3D. La vista es una ventana OpenGL nativa (QOpenGLWindow) incrustada:
+    con un QOpenGLWidget, Qt pasa a componer TODA la ventana principal por OpenGL y cada refresco
+    de las gráficas 2D se sube como textura, lo que hace caer los fps de toda la app."""
+
     def __init__(self, cfg, side="der"):
         super().__init__()
-        fmt = self.format()                      # conserva la versión de GL; solo agrega antialiasing
-        fmt.setSamples(4)
+        self.view = _View(cfg, side)
+        box = QtWidgets.QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.addWidget(QtWidgets.QWidget.createWindowContainer(self.view, self))
+        self.pts = self.view.pts
+        self.set_state = self.view.set_state
+        self.reset_view = self.view.reset_view
+
+
+class _View(GLViewMixin, QtOpenGL.QOpenGLWindow):
+    def __init__(self, cfg, side="der"):
+        super().__init__()
+        fmt = QtGui.QSurfaceFormat.defaultFormat()   # conserva la versión de GL
+        fmt.setDepthBufferSize(24)                   # QOpenGLWindow no pide z-buffer por defecto
+        fmt.setSamples(4)                            # antialiasing
         self.setFormat(fmt)
         self.setBackgroundColor(BG)
         L, W = cfg["largo_mm"], cfg["ancho_mm"]
@@ -93,29 +115,41 @@ class Insole3D(gl.GLViewWidget):
         w_s = np.exp(-((self.pos[:, None, 0] - self.pos[None, :, 0]) ** 2
                        + (self.pos[:, None, 1] - self.pos[None, :, 1]) ** 2) / (2 * self.sigma ** 2))
         self.kern_pts = w_s / np.maximum(w_s.sum(-1), 1.0)[:, None]   # campo evaluado en los sensores
+        # topología constante (se reutiliza en cada fotograma)
+        m = len(self.ring[0])
+        self.ring_next = np.roll(np.arange(m), -1)
+        k = np.arange(m)[:, None] * 4
+        self.faces_wall = np.vstack([np.hstack([k, k + 1, k + 2]), np.hstack([k, k + 2, k + 3])])
+        self.faces_slab = np.vstack([self.faces_grid, NV * NU + self.faces_wall])
+        self.wire_sel = np.arange(0, m, 5)
+        # rejilla: segmentos (a, b) de índices planos de la malla
+        rows = [np.arange(i * NU, (i + 1) * NU) for i in range(0, NV, 9)]
+        cols = [np.arange(j, NV * NU, NU) for j in range(0, NU, 5)]
+        self.grid_idx = np.concatenate([np.repeat(r, 2)[1:-1] for r in rows + cols])
 
         self.build()
         self.set_state(np.zeros((len(self.pts), 2)), np.zeros(len(self.pts)), np.zeros(len(self.pts)))
         self.reset_view()
+
+    def devicePixelRatioF(self):                 # GLViewMixin lo espera (API de QWidget)
+        return self.devicePixelRatio()
 
     # ---------- geometría
     def slab_mesh(self, x, y, z_lo, z_hi, top_colors, side_color):
         """Prisma entre z_lo y z_hi sobre la malla (x, y): cara superior con colores por vértice,
         paredes con sombreado según su orientación. Devuelve (vértices, caras, colores)."""
         n = NV * NU
-        top = np.column_stack([x.ravel(), y.ravel(), z_hi.ravel()])
-        verts, faces, cols = [top], [self.faces_grid], [top_colors.reshape(n, 4)]
         rx, ry = x[self.ring], y[self.ring]
         rlo, rhi = z_lo[self.ring], z_hi[self.ring]
         m = len(rx)
-        j = np.roll(np.arange(m), -1)
-        quad = np.empty((m * 4, 3))
-        quad[0::4] = np.column_stack([rx, ry, rlo])
-        quad[1::4] = np.column_stack([rx[j], ry[j], rlo[j]])
-        quad[2::4] = np.column_stack([rx[j], ry[j], rhi[j]])
-        quad[3::4] = np.column_stack([rx, ry, rhi])
-        k = n + np.arange(m)[:, None] * 4
-        f = np.vstack([np.hstack([k, k + 1, k + 2]), np.hstack([k, k + 2, k + 3])])
+        j = self.ring_next
+        verts = np.empty((n + 4 * m, 3))
+        verts[:n, 0], verts[:n, 1], verts[:n, 2] = x.ravel(), y.ravel(), z_hi.ravel()
+        quad = verts[n:]
+        quad[0::4, 0], quad[0::4, 1], quad[0::4, 2] = rx, ry, rlo
+        quad[1::4, 0], quad[1::4, 1], quad[1::4, 2] = rx[j], ry[j], rlo[j]
+        quad[2::4, 0], quad[2::4, 1], quad[2::4, 2] = rx[j], ry[j], rhi[j]
+        quad[3::4, 0], quad[3::4, 1], quad[3::4, 2] = rx, ry, rhi
         # normal de cada pared en el plano -> brillo
         nx, ny = ry[j] - ry, -(rx[j] - rx)
         nn = np.hypot(nx, ny) + 1e-9
@@ -123,32 +157,30 @@ class Insole3D(gl.GLViewWidget):
         lit = 0.55 + 0.6 * np.clip(sign * (nx * LIGHT[0] + ny * LIGHT[1]) / nn, -0.6, 1)
         c = np.repeat(side_color[None, :], m, 0)
         c[:, :3] *= lit[:, None]
-        verts.append(quad)
-        faces.append(f)
-        cols.append(np.repeat(c, 4, 0))
-        return np.vstack(verts), np.vstack(faces), np.vstack(cols)
+        cols = np.vstack([top_colors.reshape(n, 4), np.repeat(c, 4, 0)])
+        return verts, self.faces_slab, cols
 
     def build(self):
         z0 = np.zeros_like(self.rx)
         top_c = np.tile(rgba("#2b4954"), (NV, NU, 1))
         v, f, c = self.slab_mesh(self.rx, self.ry, z0, z0 + SLAB, top_c, rgba("#2f5a68"))
-        self.bottom = gl.GLMeshItem(vertexes=v, faces=f, vertexColors=c, smooth=False, glOptions="opaque")
+        self.bottom = gl.GLMeshItem(vertexes=v, faces=f, vertexColors=c, glOptions="opaque", **MESH)
         self.addItem(self.bottom)
         outline = np.column_stack([self.rx[self.ring], self.ry[self.ring], np.full(len(self.ring[0]), SLAB + 0.05)])
         self.addItem(gl.GLLinePlotItem(pos=np.vstack([outline, outline[:1]]), color=rgba("#3f5966"),
                                        width=1.5, antialias=True, mode="line_strip"))
-        sz = 4.0
-        for (x, y), col in zip(self.pos, self.colors):
-            sq = np.array([[x - sz, y - sz, SLAB + 0.1], [x + sz, y - sz, SLAB + 0.1],
-                           [x + sz, y + sz, SLAB + 0.1], [x - sz, y + sz, SLAB + 0.1]])
-            self.addItem(gl.GLMeshItem(vertexes=sq, faces=np.array([[0, 1, 2], [0, 2, 3]]),
-                                       color=col, smooth=False, glOptions="opaque"))
+        sz = 4.0                                   # marcas de los sensores: una sola malla
+        corners = np.array([[-sz, -sz], [sz, -sz], [sz, sz], [-sz, sz]])
+        sq = np.column_stack([(self.pos[:, None, :] + corners).reshape(-1, 2), np.full(4 * len(self.pos), SLAB + 0.1)])
+        k = 4 * np.arange(len(self.pos))[:, None]
+        self.addItem(gl.GLMeshItem(vertexes=sq, faces=np.vstack([k + [0, 1, 2], k + [0, 2, 3]]),
+                                   vertexColors=np.repeat(np.array(self.colors), 4, 0), glOptions="opaque", **MESH))
 
-        self.shadow = gl.GLMeshItem(smooth=False, glOptions="translucent")
-        self.foam = gl.GLMeshItem(smooth=False, glOptions="translucent")
+        self.shadow = gl.GLMeshItem(glOptions="translucent", **MESH)
+        self.foam = gl.GLMeshItem(glOptions="translucent", **MESH)
         self.wires = gl.GLLinePlotItem(mode="lines", color=(0.55, 0.75, 0.95, 0.35), width=1, antialias=True)
         self.pillars = gl.GLLinePlotItem(mode="lines", width=2, antialias=True)
-        self.top = gl.GLMeshItem(smooth=False, glOptions="translucent")   # deja ver sensor -> imán
+        self.top = gl.GLMeshItem(glOptions="translucent", **MESH)   # deja ver sensor -> imán
         self.grid = gl.GLLinePlotItem(mode="lines", color=(1, 1, 1, 0.22), width=1, antialias=True)
         self.edge = gl.GLLinePlotItem(mode="line_strip", color=rgba("#cfd8e3"), width=1.6, antialias=True)
         self.rest = gl.GLLinePlotItem(mode="line_strip", color=(1, 1, 1, 0.35), width=1.2, antialias=True)
@@ -184,19 +216,17 @@ class Insole3D(gl.GLViewWidget):
         bx, by = self.rx[self.ring], self.ry[self.ring]
         tx, ty, tz = x[self.ring], y[self.ring], z_lo[self.ring]
         m = len(bx)
-        j = np.roll(np.arange(m), -1)
+        j = self.ring_next
         quad = np.empty((m * 4, 3))
-        quad[0::4] = np.column_stack([bx, by, np.full(m, SLAB)])
-        quad[1::4] = np.column_stack([bx[j], by[j], np.full(m, SLAB)])
-        quad[2::4] = np.column_stack([tx[j], ty[j], tz[j]])
-        quad[3::4] = np.column_stack([tx, ty, tz])
-        k = np.arange(m)[:, None] * 4
-        self.foam.setMeshData(vertexes=quad, faces=np.vstack([np.hstack([k, k + 1, k + 2]), np.hstack([k, k + 2, k + 3])]),
-                              color=(0.35, 0.63, 0.9, 0.06))
-        sel = np.arange(0, m, 5)
+        quad[0::4, 0], quad[0::4, 1], quad[0::4, 2] = bx, by, SLAB
+        quad[1::4, 0], quad[1::4, 1], quad[1::4, 2] = bx[j], by[j], SLAB
+        quad[2::4, 0], quad[2::4, 1], quad[2::4, 2] = tx[j], ty[j], tz[j]
+        quad[3::4, 0], quad[3::4, 1], quad[3::4, 2] = tx, ty, tz
+        self.foam.setMeshData(vertexes=quad, faces=self.faces_wall, color=(0.35, 0.63, 0.9, 0.06))
+        sel = self.wire_sel
         w = np.empty((len(sel) * 2, 3))
-        w[0::2] = np.column_stack([bx[sel], by[sel], np.full(len(sel), SLAB)])
-        w[1::2] = np.column_stack([tx[sel], ty[sel], tz[sel]])
+        w[0::2, 0], w[0::2, 1], w[0::2, 2] = bx[sel], by[sel], SLAB
+        w[1::2, 0], w[1::2, 1], w[1::2, 2] = tx[sel], ty[sel], tz[sel]
         self.wires.setData(pos=w)
 
         # capa superior
@@ -209,35 +239,26 @@ class Insole3D(gl.GLViewWidget):
         e = np.column_stack([tx, ty, z_hi[self.ring] + 0.1])
         self.edge.setData(pos=np.vstack([e, e[:1]]))
         # rejilla sobre la superficie (se curva con el cortante)
-        seg = []
-        zz = z_hi + 0.15
-        for i in range(0, NV, 9):
-            p = np.column_stack([x[i], y[i], zz[i]])
-            seg.append(np.repeat(p, 2, 0)[1:-1])
-        for jj in range(0, NU, 5):
-            p = np.column_stack([x[:, jj], y[:, jj], zz[:, jj]])
-            seg.append(np.repeat(p, 2, 0)[1:-1])
-        self.grid.setData(pos=np.vstack(seg))
+        g = self.grid_idx
+        self.grid.setData(pos=np.column_stack([x.ravel()[g], y.ravel()[g], z_hi.ravel()[g] + 0.15]))
 
         # sensor -> imán, y flechas de cortante sobre la superficie
         ps = self.kern_pts @ shear
-        cs = self.kern_pts @ comp
-        zt = SLAB + GAP - KZ * cs
-        lines, lcol, arr, acol, heads = [], [], [], [], []
-        for (px, py), (dx, dy), z, col in zip(self.pos, ps, zt, self.colors):
-            lines += [[px, py, SLAB], [px + dx, py + dy, z]]
-            lcol += [col * [1, 1, 1, 0.9]] * 2
-            a0 = [px + dx, py + dy, z + TOP + 0.4]
-            a1 = [px + 3.5 * dx, py + 3.5 * dy, z + TOP + 0.4]      # flecha x3.5 del desplazamiento
-            arr += [a0, a1]
-            acol += [col, col]
-            heads.append(a1)
-        self.pillars.setData(pos=np.array(lines), color=np.array(lcol))
-        self.arrows.setData(pos=np.array(arr), color=np.array(acol))
+        zt = SLAB + GAP - KZ * (self.kern_pts @ comp)
+        n = len(self.pos)
+        tip = np.column_stack([self.pos + ps, zt])
+        lines = np.empty((2 * n, 3))
+        lines[0::2] = np.column_stack([self.pos, np.full(n, SLAB)])
+        lines[1::2] = tip
+        arr = np.empty((2 * n, 3))
+        arr[0::2] = tip + [0, 0, TOP + 0.4]
+        arr[1::2] = np.column_stack([self.pos + 3.5 * ps, zt + TOP + 0.4])   # flecha x3.5 del desplazamiento
+        cols = np.repeat(np.array(self.colors), 2, 0)
+        self.pillars.setData(pos=lines, color=cols * [1, 1, 1, 0.9])
+        self.arrows.setData(pos=arr, color=cols)
         big = np.hypot(ps[:, 0], ps[:, 1]) > 0.5
-        self.heads.setData(pos=np.array(heads)[big] if big.any() else np.zeros((0, 3)),
-                           color=np.array(self.colors)[big] if big.any() else (1, 1, 1, 1))
-
+        # siempre arrays (pyqtgraph 0.14 falla al pintar con color tupla y sin puntos)
+        self.heads.setData(pos=arr[1::2][big], color=np.array(self.colors)[big])
 
 # ---------------- prueba con pisada sintética --------------------------------
 def gait(phase, n=5):
