@@ -9,8 +9,9 @@
   (bit-banging en modo open-drain). Los dos buses no se usan a la vez: se recorren uno tras otro.
 
   Conexiones (ESP32-C3 Super Mini). Todos los sensores: VDD y CS -> 3V3, GND -> GND.
-      Bus 0: SDA GPIO4, SCL GPIO3   (pensado para 2 sensores)
-      Bus 1: SDA GPIO6, SCL GPIO7   (pensado para 3 sensores)
+      Bus 0: SDA GPIO4, SCL GPIO3   hallux 0x0C, metatarso izq 0x0D, metatarso der 0x0E
+      Bus 1: SDA GPIO6, SCL GPIO7   talón 0x0C, mediopié 0x0F
+      (posiciones y colores en python/pie_config.json, por <bus>:<addr>)
   Evitar GPIO2/8/9 (arranque; 8 = LED, 9 = BOOT) y GPIO20/21 (UART0).
   Pull-ups externos de 2.2-4.7k en SDA y SCL de cada bus (los internos de ~45k no bastan).
   Se buscan sensores en 0x0C-0x1B en ambos buses (máx. 5 en total). Los sensores de un mismo

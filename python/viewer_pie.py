@@ -8,7 +8,8 @@ viewer_pie.py — Visor EXPERIMENTAL de distribución de carga en el pie (solo e
     "calibracion"): d = poly(|Bz|^(-1/3)). Por ahora la del primer sensor para todos.
   - Carga de cada sensor = compresión = d en la tara − d  [mm]. Pulsar "Tara" SIN carga.
   - Centro de presión (COP) y su estela de los últimos segundos.
-  - Posiciones de los sensores en pie_config.json (o --config otro.json).
+  - Posiciones, nombres y colores de los sensores en pie_config.json (o --config otro.json).
+    Cada punto se identifica por "<bus>:<addr>" (línea S del firmware), no por el orden de detección.
 
 Uso:
     python viewer_pie.py                     # autodetecta el puerto, pie derecho
@@ -26,7 +27,7 @@ import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtWidgets
 
-from viewer import LIMIT, SENS_Z, Reader, find_port, signed, status_text
+from viewer import LIMIT, SENS_Z, Reader, find_port, sensor_id, signed, status_text
 
 HERE = Path(__file__).resolve().parent
 TRAIL_S = 2.0          # duración de la estela del COP
@@ -42,10 +43,12 @@ FOOT_OUTLINE = [
 
 
 def distance_mm(bz, cal):
-    """Bz [mT] -> (distancia [mm], dentro del rango calibrado). Fuera del rango se recorta."""
+    """Bz [mT] -> (distancia [mm], dentro del rango calibrado). Fuera del rango se recorta.
+    "offset_mm" (opcional) se suma al polinomio: corrige un offset del banco de calibración."""
     zmin, zmax = cal["z_min_mT"], cal["z_max_mT"]
     a = min(max(abs(bz), zmin), zmax)
-    return float(np.polyval(cal["coef"], a ** (-1 / 3))), zmin <= abs(bz) <= zmax
+    d = float(np.polyval(cal["coef"], a ** (-1 / 3))) + cal.get("offset_mm", 0.0)
+    return d, zmin <= abs(bz) <= zmax
 
 
 def inside_polygon(px, py, poly):
@@ -75,8 +78,9 @@ class PieViewer(QtWidgets.QMainWindow):
         self.th = cfg["umbral_mm"]
         self.th_total = cfg["umbral_total_mm"]
         # cada punto puede tener su propia "calibracion"; si no, usa la global
-        self.points = [dict(p, x=fx(p["x"]), cal=p.get("calibracion", cfg["calibracion"]))
-                       for p in cfg["puntos"]]
+        # "idx" = posición del sensor en la línea D (None si no está conectado); se fija al llegar la línea S
+        self.points = [dict(p, id=sensor_id(p["id"]), x=fx(p["x"]), idx=None, color=p.get("color", "#fff"),
+                            cal=p.get("calibracion", cfg["calibracion"])) for p in cfg["puntos"]]
         self.pos = np.array([[p["x"], p["y"]] for p in self.points], dtype=float)
 
         # rejilla y máscara del pie
@@ -119,11 +123,12 @@ class PieViewer(QtWidgets.QMainWindow):
         bar.setImageItem(self.img, insert_in=self.plot)
         ox, oy = zip(*(outline + outline[:1]))
         self.plot.plot(ox, oy, pen=pg.mkPen("#ccc", width=2))
-        self.scatter = pg.ScatterPlotItem(pos=self.pos, size=14, pen=pg.mkPen("w", width=2), brush=None)
+        self.scatter = pg.ScatterPlotItem(pos=self.pos, size=14, brush=None,
+                                          pen=[pg.mkPen(p["color"], width=3) for p in self.points])
         self.plot.addItem(self.scatter)
         self.labels = []
         for p in self.points:
-            t = pg.TextItem(anchor=(0.5, 1.4), color="w")
+            t = pg.TextItem(anchor=(0.5, 1.4), color=p["color"])
             t.setPos(p["x"], p["y"])
             self.plot.addItem(t)
             self.labels.append(t)
@@ -144,7 +149,9 @@ class PieViewer(QtWidgets.QMainWindow):
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setMaximumHeight(170)
         for i, p in enumerate(self.points):
-            self.table.setItem(i, 0, QtWidgets.QTableWidgetItem(f"S{p['sensor']} {p['nombre']}"))
+            item = QtWidgets.QTableWidgetItem(f"{p['nombre']} ({p['id']})")
+            item.setForeground(pg.mkColor(p["color"]))
+            self.table.setItem(i, 0, item)
         pl.addWidget(self.table)
         pl.addWidget(QtWidgets.QLabel("Mensajes del ESP32"))
         self.log = QtWidgets.QPlainTextEdit(readOnly=True)
@@ -178,8 +185,8 @@ class PieViewer(QtWidgets.QMainWindow):
             return
         self.base = []
         for p in self.points:
-            i = p["sensor"] - 1
-            r = self.recent[i] if i < self.n_sens else None
+            i = p["idx"]
+            r = self.recent[i] if i is not None else None
             self.base.append(distance_mm(np.mean(r), p["cal"])[0] if r else math.nan)
         self.trail.clear()
         self.note("tara (d sin carga): " + ", ".join(
@@ -194,10 +201,15 @@ class PieViewer(QtWidgets.QMainWindow):
             self.recent = [deque(maxlen=150) for _ in range(self.n_sens)]
             self.state = ["—"] * self.n_sens
             self.base = None
-            self.note(f"{self.n_sens} sensor(es): {', '.join(f[2:])} — pulsar Tara sin carga")
-            missing = [p["sensor"] for p in self.points if p["sensor"] > self.n_sens]
+            ids = [sensor_id(s) for s in f[2:2 + self.n_sens]]
+            for p in self.points:
+                p["idx"] = ids.index(p["id"]) if p["id"] in ids else None
+            known = {p["id"]: p["nombre"] for p in self.points}
+            self.note(f"{self.n_sens} sensor(es): " + ", ".join(f"{known.get(s, '?')}={s}" for s in ids)
+                      + " — pulsar Tara sin carga")
+            missing = [f"{p['nombre']} ({p['id']})" for p in self.points if p["idx"] is None]
             if missing:
-                self.note(f"AVISO: el config usa S{missing} pero solo hay {self.n_sens} sensores")
+                self.note(f"AVISO: no se detectó {', '.join(missing)}")
         elif line.startswith("C,"):
             self.cfg_sensor = tuple(int(v) for v in f[1:5])
             self.base = None
@@ -233,8 +245,8 @@ class PieViewer(QtWidgets.QMainWindow):
         self.acc = [[] for _ in range(self.n_sens)]
         dist, in_range = [], []
         for p in self.points:
-            i = p["sensor"] - 1
-            if i >= self.n_sens or math.isnan(bz[i]):
+            i = p["idx"]
+            if i is None or math.isnan(bz[i]):
                 dist.append(math.nan)
                 in_range.append(True)
                 continue
@@ -249,8 +261,8 @@ class PieViewer(QtWidgets.QMainWindow):
 
         loads = []
         for row, p in enumerate(self.points):
-            i = p["sensor"] - 1
-            if i >= self.n_sens or math.isnan(dist[row]) or self.state[i] != "OK":
+            i = p["idx"]
+            if i is None or math.isnan(dist[row]) or self.state[i] != "OK":
                 loads.append(math.nan)
                 continue
             comp = self.base[row] - dist[row]
@@ -296,8 +308,8 @@ class PieViewer(QtWidgets.QMainWindow):
             self.table.setItem(r, c, item)
 
         for row, p in enumerate(self.points):
-            i = p["sensor"] - 1
-            if i >= self.n_sens:
+            i = p["idx"]
+            if i is None:
                 cell(row, 5, "no conectado", "#d00")
                 continue
             cell(row, 1, f"{bz[i]:.2f}")

@@ -19,6 +19,7 @@ Uso:
 
 import argparse
 import bisect
+import json
 import math
 import queue
 import threading
@@ -38,7 +39,8 @@ SENS_Z = [1.210, 0.968, 0.726, 0.605, 0.484, 0.403, 0.323, 0.242]
 LIMIT = [32767, 32767, 22000, 11000]       # tabla 21: máximo |LSB| por RES (TCMP_EN=0)
 STATUS_BITS = [(0x80, "BURST"), (0x40, "WOC"), (0x20, "SM"), (0x10, "ERROR"),
                (0x08, "SED"), (0x04, "RS")]
-COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4"]
+COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4"]   # sensores que no están en el config
+CONFIG = Path(__file__).resolve().parent / "pie_config.json"
 WINDOW_S = 10.0                            # ventana inicial [s]
 WINDOW_MAX_S = 60.0
 
@@ -62,6 +64,27 @@ def status_text(st):
         return "sin respuesta I2C"
     names = [n for bit, n in STATUS_BITS if st & bit]
     return f"0x{st:02X} [{' '.join(names) or '-'}]"
+
+
+def sensor_id(s):
+    """'1:c' / '1:0C' -> '1:0C' (mismo formato que la línea S del firmware)."""
+    bus, addr = s.strip().split(":")
+    return f"{int(bus)}:{int(addr, 16):02X}"
+
+
+def sensor_map(path=CONFIG):
+    """{'<bus>:<addr>': (nombre, color)} de los puntos de pie_config.json ({} si no existe)."""
+    try:
+        pts = json.loads(Path(path).read_text(encoding="utf-8"))["puntos"]
+        return {sensor_id(p["id"]): (p["nombre"], p.get("color")) for p in pts}
+    except (OSError, KeyError, ValueError):
+        return {}
+
+
+def sensor_label(i, sid, smap):
+    """Nombre y color del i-ésimo sensor detectado: los del config, o S<i+1> y un color por defecto."""
+    name, color = smap.get(sid, (None, None))
+    return name or f"S{i + 1}", color or COLORS[i % len(COLORS)]
 
 
 def tconv_ms(osr, filt):
@@ -118,6 +141,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.resize(1400, 850)
 
         self.sensors = []                  # ["0:0C", ...]
+        self.labels = []                   # (nombre, color) por sensor, de pie_config.json
         self.cfg = (0, 2, 0, 2)            # gain, res, osr, filt
         self.t0 = None
         self.wrap = self.last_us = 0
@@ -276,25 +300,27 @@ class Viewer(QtWidgets.QMainWindow):
 
     # ---------- protocolo
     def on_sensors(self, fields):
-        self.sensors = fields[2:]           # S,<n>,<bus>:<addr>,...
+        self.sensors = [sensor_id(s) for s in fields[2:]]   # S,<n>,<bus>:<addr>,...
+        self.labels = labels = [sensor_label(i, s, sensor_map()) for i, s in enumerate(self.sensors)]
         for p in self.plots:
             for c in p.listDataItems():
                 p.removeItem(c)
-        self.curves = [[p.plot(pen=pg.mkPen(COLORS[i], width=1.5), name=f"S{i + 1}",
+        self.curves = [[p.plot(pen=pg.mkPen(color, width=1.5), name=name,
                                connect="finite") for p in self.plots]
-                       for i in range(len(self.sensors))]
+                       for name, color in labels]
         self.data = [[deque(maxlen=100000) for _ in range(4)] for _ in self.sensors]   # t, x, y, z
         self.last = [(math.nan, math.nan, math.nan, "—") for _ in self.sensors]
         self.table.setRowCount(len(self.sensors))
         for i, addr in enumerate(self.sensors):
             for c in range(2, 7):
                 self.table.setItem(i, c, QtWidgets.QTableWidgetItem(""))
-            self.table.setItem(i, 0, QtWidgets.QTableWidgetItem(f"S{i + 1}"))
-            self.table.item(i, 0).setForeground(pg.mkColor(COLORS[i]))
+            self.table.setItem(i, 0, QtWidgets.QTableWidgetItem(labels[i][0]))
+            self.table.item(i, 0).setForeground(pg.mkColor(labels[i][1]))
             bus, a = addr.split(":")
             self.table.setItem(i, 1, QtWidgets.QTableWidgetItem(f"bus{bus} 0x{a}"))
         self.t0 = None
-        self.note(f"{len(self.sensors)} sensor(es): {', '.join(self.sensors) or 'ninguno'}")
+        self.note(f"{len(self.sensors)} sensor(es): "
+                  + (", ".join(f"{n}={s}" for (n, _), s in zip(labels, self.sensors)) or "ninguno"))
 
     def on_config(self, fields):
         g, r, o, f = (int(v) for v in fields[1:5])
@@ -347,7 +373,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.err_count[i] = self.err_count.get(i, 0) + 1
         now = time.time()
         if now - self.last_err_log.get(i, 0) >= 1.0:
-            self.note(f"S{i + 1} {text}  ({self.err_count[i]} errores)")
+            self.note(f"{self.labels[i][0]} {text}  ({self.err_count[i]} errores)")
             self.last_err_log[i] = now
             self.err_count[i] = 0
 

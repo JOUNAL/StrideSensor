@@ -4,6 +4,7 @@
 - `firmware/StrideSensor/StrideSensor.ino`: detecta de 1 a 4 MLX90393 en los dos buses I2C, los configura, mide y envía los valores **crudos** con sus status bytes.
 - `firmware/StrideSensorC3/StrideSensorC3.ino`: misma función y mismo protocolo para **ESP32-C3 Super Mini**, de 1 a 5 sensores en dos buses I2C por software (ver abajo).
 - `python/viewer.py`: gráficas en tiempo real, cambio de configuración, estado por sensor y registro de mensajes del ESP32.
+- `web/`: el mismo visor (señales + carga en el pie) en el navegador, con simulador y conexión USB por Web Serial (ver `web/README.md`).
 - `banco_calibracion/`: banco de calibración con motor paso a paso (independiente, ver su README).
 
 ## Conexión
@@ -77,11 +78,21 @@ python python/viewer_pie.py --pie izq       # espeja las coordenadas
 python python/viewer_pie.py --config otro.json
 ```
 1. Con el pie **sin carga**, pulsar **Tara**. Repetirla si cambias la configuración del sensor.
-2. Bz se convierte a distancia imán–sensor con la curva del banco de calibración (`"calibracion"` en el config): `d = poly(|Bz|^(-1/3))`. **Por ahora se usa la del primer sensor para los 4** (`calib_20261130_222644.csv`, rep 1, RMSE 70 µm, válida para |Bz| entre 2 y 52 mT ≈ 10 a 0 mm). Fuera de ese rango se recorta y la tabla lo marca con `*`.
+2. Bz se convierte a distancia imán–sensor con la curva del banco de calibración (`"calibracion"` en el config): `d = poly(|Bz|^(-1/3))`. **Por ahora se usa la del primer sensor para los 5** (`calib_20261130_222644.csv`, rep 1, RMSE 70 µm, válida para |Bz| entre 2 y 52 mT ≈ 10 a 0 mm). Fuera de ese rango se recorta y la tabla lo marca con `*`.
 3. Carga de cada sensor = compresión = d en la tara − d (mm). Por debajo de `umbral_mm` cuenta como 0.
-4. Color = % de la suma de las 4 compresiones. Si la suma es menor que `umbral_total_mm`, muestra "Sin carga".
+4. Color = % de la suma de las compresiones. Si la suma es menor que `umbral_total_mm`, muestra "Sin carga".
 5. Un sensor con `ERR` o `SAT` queda fuera del total.
 
 Cuando tengas la curva de cada sensor, agrega `"calibracion": {...}` dentro de su punto, con el mismo formato que la global.
 
-Posiciones en `python/pie_config.json`: mm sobre un pie derecho visto desde arriba (x = 0 borde medial, y = 0 talón), y qué sensor S1–S4 va en cada punto. Por defecto: talón, 1er metatarso, 5º metatarso y hallux.
+Posiciones en `python/pie_config.json`: mm sobre un pie derecho visto desde arriba (x = 0 borde medial, y = 0 talón). Cada punto se identifica por `"id": "<bus>:<addr>"` (tal como lo informa la ESP32 en la línea `S`), así que el mapeo no cambia si falta un sensor. El nombre y el `"color"` de cada sensor se usan en **todos** los visores (`viewer.py`, `viewer_pie.py` y `web/`).
+
+| Sensor | Bus (firmware) | Dirección | Color |
+|---|---|---|---|
+| Talón | 1 (GPIO6/7) | 0x0C | rosado `#ff5fa2` |
+| Mediopié | 1 (GPIO6/7) | 0x0F | verde `#3ddc84` |
+| Metatarso izq (1º, medial) | 0 (GPIO4/5) | 0x0D | naranja `#ff9f1c` |
+| Metatarso der (5º, lateral) | 0 (GPIO4/5) | 0x0E | cyan `#22d3ee` |
+| Hallux | 0 (GPIO4/5) | 0x0C | morado `#a970ff` |
+
+Orden de detección (S1…S5): bus 0 y luego bus 1, por dirección → hallux, metatarso izq, metatarso der, talón, mediopié.
